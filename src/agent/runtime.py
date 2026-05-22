@@ -1,11 +1,12 @@
 """Agent Runtime — Manages agent process lifecycle."""
 
+import json
 import os
 import signal
 import subprocess
 import logging
 from enum import Enum
-from typing import Dict, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -18,10 +19,73 @@ class RuntimeState(Enum):
     CRASHED = "crashed"
 
 
+class TraceAggregationError(RuntimeError):
+    pass
+
+
+class TraceAggregator:
+    def __init__(self, max_trace_bytes: int = 1024 * 1024):
+        if max_trace_bytes < 1:
+            raise ValueError("max trace bytes must be positive")
+        self.max_trace_bytes = max_trace_bytes
+        self._traces: Dict[str, List[Dict[str, Any]]] = {}
+        self._outcomes: Dict[str, Dict[str, Any]] = {}
+
+    def aggregate(self, trace_id: str, spans: Iterable[Dict[str, Any]], attempt_id: str) -> Dict[str, Any]:
+        accepted: List[Dict[str, Any]] = []
+        total_bytes = 0
+        span_count = 0
+
+        for span in spans:
+            span_count += 1
+            span_size = self._span_size(span)
+            if total_bytes + span_size > self.max_trace_bytes:
+                self._record_outcome(attempt_id, trace_id, "rejected", total_bytes, span_count)
+                raise TraceAggregationError("trace aggregation memory limit exceeded")
+            accepted.append(dict(span))
+            total_bytes += span_size
+
+        self._traces[trace_id] = accepted
+        self._record_outcome(attempt_id, trace_id, "completed", total_bytes, span_count)
+        return {
+            "trace_id": trace_id,
+            "span_count": len(accepted),
+            "bytes": total_bytes,
+        }
+
+    def outcome(self, attempt_id: str) -> Optional[Dict[str, Any]]:
+        outcome = self._outcomes.get(attempt_id)
+        return dict(outcome) if outcome else None
+
+    def trace_span_count(self, trace_id: str) -> int:
+        return len(self._traces.get(trace_id, ()))
+
+    def _span_size(self, span: Dict[str, Any]) -> int:
+        return len(json.dumps(span, sort_keys=True, default=str).encode("utf-8"))
+
+    def _record_outcome(
+        self,
+        attempt_id: str,
+        trace_id: str,
+        status: str,
+        bytes_used: int,
+        span_count: int,
+    ) -> None:
+        self._outcomes[attempt_id] = {
+            "attempt_id": attempt_id,
+            "trace_id": trace_id,
+            "status": status,
+            "bytes": bytes_used,
+            "span_count": span_count,
+            "limit": self.max_trace_bytes,
+        }
+
+
 class AgentRuntime:
-    def __init__(self):
+    def __init__(self, max_trace_bytes: int = 1024 * 1024):
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
+        self._trace_aggregator = TraceAggregator(max_trace_bytes=max_trace_bytes)
 
     def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
         if agent_id in self._processes and self._processes[agent_id].poll() is None:
@@ -76,6 +140,15 @@ class AgentRuntime:
     def is_running(self, agent_id: str) -> bool:
         proc = self._processes.get(agent_id)
         return proc is not None and proc.poll() is None
+
+    def aggregate_trace(self, trace_id: str, spans: Iterable[Dict[str, Any]], attempt_id: str) -> Dict[str, Any]:
+        return self._trace_aggregator.aggregate(trace_id, spans, attempt_id)
+
+    def trace_aggregation_outcome(self, attempt_id: str) -> Optional[Dict[str, Any]]:
+        return self._trace_aggregator.outcome(attempt_id)
+
+    def trace_span_count(self, trace_id: str) -> int:
+        return self._trace_aggregator.trace_span_count(trace_id)
 
 # 2019-01-11T10:56:26 update
 
