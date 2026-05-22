@@ -1,0 +1,99 @@
+name: Publish Container Image
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    outputs:
+      image-digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+  scan-image:
+    runs-on: ubuntu-latest
+    needs: build-image
+    outputs:
+      approved-digest: ${{ steps.approve.outputs.approved_digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan immutable digest
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}@${{ needs.build-image.outputs.image-digest }}
+          format: json
+          output: trivy-results.json
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+      - id: approve
+        name: Record scan approval
+        run: |
+          digest="${IMAGE_NAME}@${{ needs.build-image.outputs.image-digest }}"
+          DIGEST="${digest}" python - <<PY
+          import json
+          import os
+          digest = os.environ["DIGEST"]
+          with open("scan-approval.json", "w", encoding="utf-8") as handle:
+              json.dump({"status": "approved", "digest": digest}, handle)
+          PY
+          echo "approved_digest=${digest}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scan-approval
+          path: scan-approval.json
+
+  sign-image:
+    runs-on: ubuntu-latest
+    needs:
+      - build-image
+      - scan-image
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scan-approval
+      - uses: sigstore/cosign-installer@v3
+      - name: Validate scan approval and sign digest
+        run: |
+          digest="${IMAGE_NAME}@${{ needs.build-image.outputs.image-digest }}"
+          approved="$(python tools/validate_image_promotion.py --digest "${digest}" --scan-report scan-approval.json)"
+          cosign sign --yes "${approved}"
+
+  promote-image:
+    runs-on: ubuntu-latest
+    needs:
+      - build-image
+      - scan-image
+      - sign-image
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: scan-approval
+      - name: Refuse promotion without digest scan approval
+        run: |
+          digest="${IMAGE_NAME}@${{ needs.build-image.outputs.image-digest }}"
+          python tools/validate_image_promotion.py --digest "${digest}" --scan-report scan-approval.json
