@@ -1,12 +1,15 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Request
 from typing import List, Dict, Optional
 
 from src.agent import AgentRegistry, AgentStatus
+from src.api.auth import AuthError, auth_manager
+from src.api.webhooks import WebhookManager
 
 router = APIRouter()
 registry = AgentRegistry()
+webhook_manager = WebhookManager(auth_manager)
 
 
 @router.get("/agents")
@@ -53,6 +56,18 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.post("/workspaces/{workspace_id}/webhooks")
+async def create_webhook(workspace_id: str, target_url: str, request: Request):
+    try:
+        return webhook_manager.create_webhook(
+            request.headers.get("Authorization", ""),
+            workspace_id=workspace_id,
+            target_url=target_url,
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.reason) from exc
 
 # 2019-03-18T11:10:18 update
 
