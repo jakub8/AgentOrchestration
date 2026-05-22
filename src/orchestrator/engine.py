@@ -6,15 +6,22 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
 from src.agent import AgentRegistry, AgentStatus
+from src.common.event_retention import EventRetentionPipeline
 from src.orchestrator.scheduler import TaskScheduler
 
 logger = logging.getLogger(__name__)
 
 
 class OrchestrationEngine:
-    def __init__(self, max_workers: int = 10, agent_timeout: int = 300):
+    def __init__(
+        self,
+        max_workers: int = 10,
+        agent_timeout: int = 300,
+        event_retention: Optional[EventRetentionPipeline] = None,
+    ):
         self.registry = AgentRegistry()
         self.scheduler = TaskScheduler()
+        self.event_retention = event_retention or EventRetentionPipeline()
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
         self.agent_timeout = agent_timeout
         self._running = False
@@ -46,6 +53,11 @@ class OrchestrationEngine:
         task_id = task["id"]
         agent_id = task["target_agent"]
         logger.info(f"Executing task {task_id} on agent {agent_id}")
+        self.event_retention.record_task_event(
+            "task.execution_started",
+            task_id,
+            {"target_agent": agent_id, "task_type": task.get("type")},
+        )
 
         for hook in self._hooks["pre_execute"]:
             await hook(task)
@@ -66,9 +78,20 @@ class OrchestrationEngine:
                 await hook(task, result)
 
             logger.info(f"Task {task_id} completed successfully")
+            result_status = result.get("status") if isinstance(result, dict) else "completed"
+            self.event_retention.record_task_event(
+                "task.execution_completed",
+                task_id,
+                {"result_status": result_status},
+            )
 
         except Exception as e:
             logger.error(f"Task {task_id} failed: {e}")
+            self.event_retention.record_task_event(
+                "task.execution_failed",
+                task_id,
+                {"error": str(e), "error_type": type(e).__name__, "target_agent": agent_id},
+            )
             for hook in self._hooks["on_error"]:
                 await hook(task, e)
 
