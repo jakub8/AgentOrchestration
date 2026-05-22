@@ -30,22 +30,45 @@ class PriorityQueue:
         return len(self._queue)
 
 
+class QueueCapacityError(RuntimeError):
+    def __init__(self, queue: str, limit: int):
+        super().__init__(f"queue '{queue}' capacity limit {limit} reached")
+        self.queue = queue
+        self.limit = limit
+
+
 class TaskScheduler:
-    def __init__(self):
+    def __init__(self, queue_capacity_limits: Optional[Dict[str, int]] = None):
         self._queues: Dict[str, PriorityQueue] = {}
         self._scheduled: Dict[str, float] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
+        self._queue_capacity_limits: Dict[str, int] = {}
+        self._queue_capacity_used: Dict[str, int] = {}
+        self._last_enqueue_decision: Optional[Dict[str, Any]] = None
+        for queue, limit in (queue_capacity_limits or {}).items():
+            self.set_queue_capacity_limit(queue, limit)
 
     def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+        self._reserve_queue_capacity(queue, task)
         task_id = str(uuid4())
-        task["id"] = task_id
-        task["enqueued_at"] = time.time()
-        task["retries"] = 0
-
+        queued_task = dict(task)
+        queued_task["id"] = task_id
+        queued_task["enqueued_at"] = time.time()
+        queued_task["retries"] = 0
+        queued_task["last_enqueue_decision"] = self._queue_capacity_decision("enqueued", queue)
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
-        self._queues[queue].push(task, priority)
+
+        try:
+            self._queues[queue].push(queued_task, priority)
+        except Exception:
+            self._release_queue_capacity(queue)
+            task["last_enqueue_decision"] = self._queue_capacity_decision("enqueue_rollback", queue)
+            raise
+
+        task.clear()
+        task.update(queued_task)
         return task_id
 
     def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
@@ -65,6 +88,7 @@ class TaskScheduler:
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
             if task:
+                self._release_queue_capacity(queue)
                 self._in_flight[task["id"]] = task
                 return task
         return None
@@ -80,6 +104,48 @@ class TaskScheduler:
                 self.enqueue(task, queue, priority=task.get("priority", 0))
                 return True
         return False
+
+    def set_queue_capacity_limit(self, queue: str, limit: int) -> None:
+        if limit < 1:
+            raise ValueError("queue capacity limit must be positive")
+        self._queue_capacity_limits[queue] = limit
+        self._queue_capacity_used.setdefault(queue, 0)
+
+    def queue_capacity_used(self, queue: str = "default") -> int:
+        return self._queue_capacity_used.get(queue, 0)
+
+    def last_enqueue_decision(self) -> Optional[Dict[str, Any]]:
+        return dict(self._last_enqueue_decision) if self._last_enqueue_decision else None
+
+    def _reserve_queue_capacity(self, queue: str, task: Dict) -> None:
+        limit = self._queue_capacity_limits.get(queue)
+        if limit is None:
+            return
+
+        used = self._queue_capacity_used.get(queue, 0)
+        if used >= limit:
+            decision = self._queue_capacity_decision("queue_capacity_limit", queue)
+            task["last_enqueue_decision"] = decision
+            raise QueueCapacityError(queue, limit)
+        self._queue_capacity_used[queue] = used + 1
+
+    def _release_queue_capacity(self, queue: str) -> None:
+        if queue not in self._queue_capacity_limits:
+            return
+        used = self._queue_capacity_used.get(queue, 0)
+        if used > 0:
+            self._queue_capacity_used[queue] = used - 1
+
+    def _queue_capacity_decision(self, reason: str, queue: str) -> Dict[str, Any]:
+        decision = {
+            "reason": reason,
+            "queue": queue,
+            "capacity_limited": queue in self._queue_capacity_limits,
+            "limit": self._queue_capacity_limits.get(queue),
+            "used": self._queue_capacity_used.get(queue, 0),
+        }
+        self._last_enqueue_decision = decision
+        return dict(decision)
 
 # 2019-04-25T08:37:12 update
 
