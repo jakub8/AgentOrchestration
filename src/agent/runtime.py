@@ -5,7 +5,8 @@ import signal
 import subprocess
 import logging
 from enum import Enum
-from typing import Dict, Optional
+from threading import Lock
+from typing import Any, Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -18,10 +19,60 @@ class RuntimeState(Enum):
     CRASHED = "crashed"
 
 
+class AdvisoryLockError(RuntimeError):
+    pass
+
+
+class AdvisoryLockManager:
+    def __init__(self):
+        self._guard = Lock()
+        self._held_locks = set()
+        self._outcomes: Dict[str, Dict[str, Any]] = {}
+
+    def run(self, lock_key: str, attempt_id: str, operation: Callable[[], Any]) -> Any:
+        with self._guard:
+            if lock_key in self._held_locks:
+                self._record_outcome(attempt_id, lock_key, "rejected", "lock already held")
+                raise AdvisoryLockError(f"advisory lock '{lock_key}' is already held")
+            self._held_locks.add(lock_key)
+
+        try:
+            result = operation()
+        except Exception as exc:
+            self._record_outcome(attempt_id, lock_key, "failed", type(exc).__name__)
+            raise
+        else:
+            self._record_outcome(attempt_id, lock_key, "completed", None)
+            return result
+        finally:
+            with self._guard:
+                self._held_locks.discard(lock_key)
+
+    def is_held(self, lock_key: str) -> bool:
+        with self._guard:
+            return lock_key in self._held_locks
+
+    def outcome(self, attempt_id: str) -> Optional[Dict[str, Any]]:
+        outcome = self._outcomes.get(attempt_id)
+        return dict(outcome) if outcome else None
+
+    def _record_outcome(self, attempt_id: str, lock_key: str, status: str, detail: Optional[str]) -> None:
+        self._outcomes.setdefault(
+            attempt_id,
+            {
+                "attempt_id": attempt_id,
+                "lock_key": lock_key,
+                "status": status,
+                "detail": detail,
+            },
+        )
+
+
 class AgentRuntime:
     def __init__(self):
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
+        self._advisory_locks = AdvisoryLockManager()
 
     def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
         if agent_id in self._processes and self._processes[agent_id].poll() is None:
@@ -76,6 +127,15 @@ class AgentRuntime:
     def is_running(self, agent_id: str) -> bool:
         proc = self._processes.get(agent_id)
         return proc is not None and proc.poll() is None
+
+    def run_with_advisory_lock(self, lock_key: str, attempt_id: str, operation: Callable[[], Any]) -> Any:
+        return self._advisory_locks.run(lock_key, attempt_id, operation)
+
+    def is_advisory_lock_held(self, lock_key: str) -> bool:
+        return self._advisory_locks.is_held(lock_key)
+
+    def advisory_lock_outcome(self, attempt_id: str) -> Optional[Dict[str, Any]]:
+        return self._advisory_locks.outcome(attempt_id)
 
 # 2019-01-11T10:56:26 update
 
