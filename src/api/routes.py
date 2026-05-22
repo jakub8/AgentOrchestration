@@ -1,12 +1,15 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Request
 from typing import List, Dict, Optional
 
 from src.agent import AgentRegistry, AgentStatus
+from src.api.auth import AuthError, auth_manager
+from src.api.task_monitor import TaskMonitor
 
 router = APIRouter()
 registry = AgentRegistry()
+task_monitor = TaskMonitor(auth_manager)
 
 
 @router.get("/agents")
@@ -53,6 +56,18 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.get("/task-monitor/long-poll")
+async def long_poll_task_monitor(request: Request, workspace_id: str, timeout: float = 0.0):
+    try:
+        return await task_monitor.long_poll(
+            request.headers.get("Authorization", ""),
+            workspace_id=workspace_id,
+            timeout=timeout,
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.reason) from exc
 
 # 2019-03-18T11:10:18 update
 
